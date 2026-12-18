@@ -154,11 +154,24 @@ final class DependencyContainer {
         memoryLoadRetryTask = Task { [weak self] in
             for await _ in triggers {
                 guard !Task.isCancelled, let self, !self.noteSpotlight.isMemoryReady else { break }
-                await self.memoryManager.load()
-                if self.memoryManager.lastFailure != .load {
-                    await self.memoryLoadDidSucceed()
-                    break
+                // A write during the read may leave this snapshot older than
+                // the store. MemoryManager advances its mutation generation
+                // synchronously before persistence/publication, so comparing
+                // generations cannot miss a write whose event has only been
+                // yielded to (but not yet consumed by) a listener. Reload
+                // until a read completes with no intervening mutation, so
+                // the Brain and Spotlight indexes reconcile that write
+                // before the readiness gate opens.
+                while !Task.isCancelled, !self.noteSpotlight.isMemoryReady {
+                    let generationBeforeLoad = self.memoryManager.mutationGeneration
+                    await self.memoryManager.load()
+                    if self.memoryManager.lastFailure == .load { break }
+                    if self.memoryManager.mutationGeneration == generationBeforeLoad {
+                        await self.memoryLoadDidSucceed()
+                        break
+                    }
                 }
+                if self.noteSpotlight.isMemoryReady { break }
             }
             eventListener.cancel()
             timer.cancel()
