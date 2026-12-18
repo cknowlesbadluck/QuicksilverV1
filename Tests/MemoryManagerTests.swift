@@ -19,6 +19,24 @@ final class MemoryManagerTests: XCTestCase {
         XCTAssertEqual(manager.value(for: "theme", category: .preference), "dark")
     }
 
+    func testMutationGenerationAdvancesForWritesAndDeletes() async throws {
+        let manager = MemoryManager(
+            store: InMemoryMemoryStore(),
+            eventBus: EventBus(),
+            logger: LoggerService()
+        )
+        let initial = manager.mutationGeneration
+
+        await manager.set(key: "theme", value: "dark", category: .preference)
+        XCTAssertGreaterThan(manager.mutationGeneration, initial)
+
+        let afterWrite = manager.mutationGeneration
+        let item = try XCTUnwrap(manager.items.first)
+        let deleted = await manager.delete(id: item.id)
+        XCTAssertTrue(deleted)
+        XCTAssertGreaterThan(manager.mutationGeneration, afterWrite)
+    }
+
     func testClearAllRetainsItemsWhenPersistenceDeleteFails() async throws {
         let store = FailingDeleteMemoryStore()
         let manager = MemoryManager(store: store, eventBus: EventBus(), logger: LoggerService())

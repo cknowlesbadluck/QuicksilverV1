@@ -15,6 +15,12 @@ public final class MemoryManager {
     }
     public private(set) var lastFailure: Failure?
 
+    /// Monotonic count of mutation attempts, advanced synchronously on the
+    /// main actor before persistence or event publication begins. Load
+    /// reconciliation can compare generations without depending on an
+    /// asynchronous event listener having consumed `.memoryDidUpdate` yet.
+    public private(set) var mutationGeneration = 0
+
     private let store: MemoryStore
     /// True when SwiftData was unavailable and memory fell back to the Keychain store (diagnostics only).
     public var usesBackupStore: Bool { store is KeychainMemoryStore }
@@ -108,15 +114,20 @@ public final class MemoryManager {
         return effective.apply(to: items)
     }
 
-    public func delete(id: UUID) async {
+    /// Deletes one item and reports persistence success so the UI can preserve focus on failure.
+    @discardableResult
+    public func delete(id: UUID) async -> Bool {
+        mutationGeneration += 1
         do {
             try await store.delete(id: id)
             items.removeAll { $0.id == id }
             if lastFailure == .delete { lastFailure = nil }
             await eventBus.publish(.memoryDidUpdate(itemID: id.uuidString))
+            return true
         } catch {
             lastFailure = .delete
             logger.error("Failed to delete memory item: \(error.localizedDescription)", category: logger.memory)
+            return false
         }
     }
 
@@ -185,6 +196,7 @@ public final class MemoryManager {
     }
 
     private func persist(_ item: MemoryItem) async {
+        mutationGeneration += 1
         do {
             try await store.save(item)
             if let index = items.firstIndex(where: { $0.id == item.id }) { items[index] = item } else { items.append(item) }
