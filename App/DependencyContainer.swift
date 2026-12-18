@@ -25,6 +25,9 @@ final class DependencyContainer {
     let nexus: NexusCoordinator
     @ObservationIgnored private var memoryLoadRetryTask: Task<Void, Never>?
     @ObservationIgnored private var memoryIndexSyncStarted = false
+    /// Memory writes observed while the Spotlight retry listener is armed.
+    /// A change during a retry read means that read may hold an older snapshot.
+    @ObservationIgnored private var retryMemoryUpdateCount = 0
 
     /// Spotlight opt-in for saved notes (off by default; M3.5-T9).
     @ObservationIgnored lazy var noteSpotlight = NoteSpotlightSync(
@@ -138,9 +141,10 @@ final class DependencyContainer {
         }
         memoryLoadRetryTask?.cancel()
         let (triggers, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        let eventListener = Task {
+        let eventListener = Task { [weak self] in
             for await _ in stream {
                 guard !Task.isCancelled else { break }
+                self?.retryMemoryUpdateCount += 1
                 continuation.yield(())
             }
         }
@@ -154,11 +158,20 @@ final class DependencyContainer {
         memoryLoadRetryTask = Task { [weak self] in
             for await _ in triggers {
                 guard !Task.isCancelled, let self, !self.noteSpotlight.isMemoryReady else { break }
-                await self.memoryManager.load()
-                if self.memoryManager.lastFailure != .load {
-                    await self.memoryLoadDidSucceed()
-                    break
+                // A write during the read queues a trigger and may leave this
+                // snapshot older than the store. Reload until a read completes
+                // with no intervening write, so the Brain and Spotlight indexes
+                // reconcile that write before the readiness gate opens.
+                while !Task.isCancelled, !self.noteSpotlight.isMemoryReady {
+                    let updatesBeforeLoad = self.retryMemoryUpdateCount
+                    await self.memoryManager.load()
+                    if self.memoryManager.lastFailure == .load { break }
+                    if self.retryMemoryUpdateCount == updatesBeforeLoad {
+                        await self.memoryLoadDidSucceed()
+                        break
+                    }
                 }
+                if self.noteSpotlight.isMemoryReady { break }
             }
             eventListener.cancel()
             timer.cancel()
