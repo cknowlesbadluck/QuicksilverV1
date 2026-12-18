@@ -83,11 +83,20 @@ final class DependencyContainerTests: XCTestCase {
             category: .preference
         )
         await store.waitForRetryLoad()
+        let generationBeforeWrite = container.memoryManager.mutationGeneration
         await container.memoryManager.set(
             key: "note.during-retry",
             value: "Written during retry load",
             category: .preference
         )
+        XCTAssertGreaterThan(
+            container.memoryManager.mutationGeneration,
+            generationBeforeWrite,
+            "the mutation must be visible synchronously, before any event listener consumes its publish"
+        )
+        // Release immediately: this is the publish-yielded-but-not-consumed
+        // interleaving from the #427 review. The generation comparison, not
+        // listener scheduling, must force one more reconciling load.
         await store.releaseRetryLoad()
 
         for _ in 0..<100 where !container.noteSpotlight.isMemoryReady {
